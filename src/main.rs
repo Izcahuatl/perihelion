@@ -3,17 +3,20 @@
 
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod config;
-mod events;
-mod engine;
-mod download;
-mod osc;
-mod audio;
-mod theme;
 mod app;
+mod audio;
+mod config;
+mod download;
+mod engine;
+mod events;
+mod hardware;
+mod model;
+mod osc;
+mod text;
+mod theme;
 
-use eframe::egui;
 use app::PerihelionApp;
+use eframe::egui;
 use theme::{load_custom_font, setup_custom_style};
 
 fn main() -> eframe::Result {

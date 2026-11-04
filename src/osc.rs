@@ -1,8 +1,8 @@
-use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use eframe::egui;
+use std::net::UdpSocket;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 
 fn extract_perihelion_value(packet: &rosc::OscPacket) -> Option<bool> {
     match packet {
@@ -38,20 +38,22 @@ pub fn run_osc_listener(tx: Sender<bool>, ctx: egui::Context, running: Arc<Atomi
     while running.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
             Ok((size, _)) => {
-                if let Ok((_, packet)) = rosc::decoder::decode_udp(&buf[..size]) {
-                    if let Some(on) = extract_perihelion_value(&packet) {
-                        if tx.send(on).is_err() {
-                            break;
-                        }
-                        ctx.request_repaint();
+                if let Ok((_, packet)) = rosc::decoder::decode_udp(&buf[..size])
+                    && let Some(on) = extract_perihelion_value(&packet)
+                {
+                    if tx.send(on).is_err() {
+                        break;
                     }
+                    ctx.request_repaint();
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 continue;
             }
             Err(_) => break,
         }
     }
 }
-

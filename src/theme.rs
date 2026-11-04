@@ -4,10 +4,12 @@ pub fn load_custom_font(cc: &eframe::CreationContext<'_>) {
     let font_data_woff2 = include_bytes!("../assets/font.woff2");
     let title_font_data_woff2 = include_bytes!("../assets/title.woff2");
 
-    let font_data_ttf = woff2_patched::convert_woff2_to_ttf(&mut std::io::Cursor::new(font_data_woff2))
-        .expect("Failed to decode font.woff2 to TTF");
-    let title_font_data_ttf = woff2_patched::convert_woff2_to_ttf(&mut std::io::Cursor::new(title_font_data_woff2))
-        .expect("Failed to decode title.woff2 to TTF");
+    let font_data_ttf =
+        woff2_patched::convert_woff2_to_ttf(&mut std::io::Cursor::new(font_data_woff2))
+            .expect("Failed to decode font.woff2 to TTF");
+    let title_font_data_ttf =
+        woff2_patched::convert_woff2_to_ttf(&mut std::io::Cursor::new(title_font_data_woff2))
+            .expect("Failed to decode title.woff2 to TTF");
 
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
@@ -28,9 +30,10 @@ pub fn load_custom_font(cc: &eframe::CreationContext<'_>) {
         .get_mut(&egui::FontFamily::Monospace)
         .unwrap()
         .insert(0, "AraletN".to_owned());
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("Title".into()), vec!["TitleFont".to_owned()]);
+    fonts.families.insert(
+        egui::FontFamily::Name("Title".into()),
+        vec!["TitleFont".to_owned()],
+    );
 
     cc.egui_ctx.set_fonts(fonts);
 }
@@ -52,10 +55,14 @@ pub fn setup_custom_style(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(80, 80, 80);
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(100, 100, 100);
 
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 55, 55));
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 70, 70));
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(110, 110, 110));
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 150, 150));
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 55, 55));
+    visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 70, 70));
+    visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(110, 110, 110));
+    visuals.widgets.active.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 150, 150));
 
     visuals.widgets.noninteractive.rounding = rounding;
     visuals.widgets.inactive.rounding = rounding;
@@ -74,4 +81,3 @@ pub fn setup_custom_style(ctx: &egui::Context) {
 
     ctx.set_style(style);
 }
-

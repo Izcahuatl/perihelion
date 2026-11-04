@@ -21,6 +21,7 @@ mimalloc = "0.1.50"
 parking_lot = "0.12"
 minreq = { version = "2.13.2", features = ["https"] }
 nanoserde = "0.2.1"
+sha2 = "0.10.9"
 
 [profile.release]
 opt-level = 3
