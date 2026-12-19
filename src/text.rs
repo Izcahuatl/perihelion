@@ -3,10 +3,21 @@ pub const STRIP_TAGS: &[&str] = &[
     "<|asr|>", "<|text|>",
 ];
 
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .position(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
 pub fn clean_transcription(text: &str) -> String {
-    let lower = text.to_lowercase();
     let has_tag = STRIP_TAGS.iter().any(|tag| text.contains(tag));
-    let has_lang_pattern = lower.contains("language ") && lower.contains("<asr_text>");
+    let has_lang_pattern = find_ascii_ignore_case(text, "language ").is_some()
+        && find_ascii_ignore_case(text, "<asr_text>").is_some();
 
     if !has_tag && !has_lang_pattern {
         let trimmed = text.trim();
@@ -24,10 +35,9 @@ pub fn clean_transcription(text: &str) -> String {
     }
 
     let mut search_pos = 0;
-    while let Some(start_idx) = result[search_pos..].to_lowercase().find("language ") {
+    while let Some(start_idx) = find_ascii_ignore_case(&result[search_pos..], "language ") {
         let abs_start = search_pos + start_idx;
-        let lower_tail = result[abs_start..].to_lowercase();
-        if let Some(end_offset) = lower_tail.find("<asr_text>")
+        if let Some(end_offset) = find_ascii_ignore_case(&result[abs_start..], "<asr_text>")
             && end_offset < 40
         {
             let actual_end = abs_start + end_offset + "<asr_text>".len();

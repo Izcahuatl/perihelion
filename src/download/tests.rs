@@ -46,7 +46,17 @@ fn valid_download_is_verified_and_replaces_existing_destination() {
     let dest = temp.destination();
     std::fs::write(&dest, b"old").unwrap();
     let (tx, _) = std::sync::mpsc::channel();
-    install_stream(&mut Cursor::new(b"hello world"), &dest, &EXPECTED, &tx).unwrap();
+    let cancel = AtomicBool::new(false);
+    install_stream(
+        &mut Cursor::new(b"hello world"),
+        &dest,
+        &EXPECTED,
+        ProgressContext::single(EXPECTED.size),
+        &tx,
+        &cancel,
+        &|| {},
+    )
+    .unwrap();
     verify_file(&dest, &EXPECTED).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"hello world");
     assert!(!temp.0.join("model.bin.part").exists());
@@ -63,7 +73,19 @@ fn truncated_and_same_size_corrupt_downloads_never_replace_existing_file() {
         let dest = temp.destination();
         std::fs::write(&dest, b"keep this").unwrap();
         let (tx, _) = std::sync::mpsc::channel();
-        assert!(install_stream(&mut Cursor::new(bytes), &dest, &EXPECTED, &tx).is_err());
+        let cancel = AtomicBool::new(false);
+        assert!(
+            install_stream(
+                &mut Cursor::new(bytes),
+                &dest,
+                &EXPECTED,
+                ProgressContext::single(EXPECTED.size),
+                &tx,
+                &cancel,
+                &|| {},
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep this");
         assert!(!temp.0.join("model.bin.part").exists());
     }
@@ -87,11 +109,130 @@ fn midstream_read_error_is_not_treated_as_successful_eof() {
     }
     let temp = TestDir::new();
     let (tx, _) = std::sync::mpsc::channel();
-    let error =
-        install_stream(&mut Failing(false), &temp.destination(), &EXPECTED, &tx).unwrap_err();
+    let cancel = AtomicBool::new(false);
+    let error = install_stream(
+        &mut Failing(false),
+        &temp.destination(),
+        &EXPECTED,
+        ProgressContext::single(EXPECTED.size),
+        &tx,
+        &cancel,
+        &|| {},
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("interrupted transfer"));
     assert!(!temp.destination().exists());
     assert!(!temp.0.join("model.bin.part").exists());
+}
+
+#[test]
+fn cancelling_download_removes_part_file_and_returns_cancelled_error() {
+    struct CancellingReader<'a> {
+        sent: usize,
+        cancel: &'a AtomicBool,
+    }
+    impl Read for CancellingReader<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.sent == 0 {
+                self.sent = 5;
+                bytes[..5].copy_from_slice(b"hello");
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(5)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+    let temp = TestDir::new();
+    let dest = temp.destination();
+    let (tx, _) = std::sync::mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let mut reader = CancellingReader {
+        sent: 0,
+        cancel: &cancel,
+    };
+    let error = install_stream(
+        &mut reader,
+        &dest,
+        &EXPECTED,
+        ProgressContext::single(EXPECTED.size),
+        &tx,
+        &cancel,
+        &|| {},
+    )
+    .unwrap_err();
+    assert!(error.is::<DownloadCancelled>());
+    assert!(!dest.exists());
+    assert!(!temp.0.join("model.bin.part").exists());
+}
+
+#[test]
+fn progress_updates_are_throttled_and_always_emit_final_byte_count() {
+    struct ByteByByte(&'static [u8]);
+    impl Read for ByteByByte {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            bytes[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+    let temp = TestDir::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let wake_count = AtomicUsize::new(0);
+    install_stream(
+        &mut ByteByByte(b"hello world"),
+        &temp.destination(),
+        &EXPECTED,
+        ProgressContext {
+            file_index: 2,
+            file_count: 6,
+            completed_bytes: 100,
+            overall_total: 200,
+        },
+        &tx,
+        &cancel,
+        &|| {
+            wake_count.fetch_add(1, Ordering::Relaxed);
+        },
+    )
+    .unwrap();
+    drop(tx);
+    let events = rx.into_iter().collect::<Vec<_>>();
+    assert!(
+        events.len() <= 2,
+        "expected throttled updates, got {}",
+        events.len()
+    );
+    assert_eq!(wake_count.load(Ordering::Relaxed), events.len());
+    let Some(DownloadEvent::Progress {
+        file_index,
+        file_count,
+        bytes,
+        total,
+        overall_bytes,
+        overall_total,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected final Progress event");
+    };
+    assert_eq!((*file_index, *file_count), (2, 6));
+    assert_eq!((*bytes, *total), (11, 11));
+    assert_eq!((*overall_bytes, *overall_total), (111, 200));
+}
+
+#[test]
+fn request_timeout_scales_with_file_size() {
+    assert_eq!(request_timeout_secs(12_000), MIN_REQUEST_TIMEOUT_SECS);
+    assert!(request_timeout_secs(200_000_000) > MIN_REQUEST_TIMEOUT_SECS);
+    assert_eq!(
+        request_timeout_secs(2_000_000_000),
+        MAX_REQUEST_TIMEOUT_SECS
+    );
 }
 
 #[test]
@@ -123,7 +264,17 @@ fn missing_content_length_is_validated_using_manifest() {
     let (url, server) = serve(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello world");
     let temp = TestDir::new();
     let (tx, _) = std::sync::mpsc::channel();
-    download_file_with_progress(&url, &temp.destination(), &EXPECTED, &tx).unwrap();
+    let cancel = AtomicBool::new(false);
+    download_file_with_progress(
+        &url,
+        &temp.destination(),
+        &EXPECTED,
+        ProgressContext::single(EXPECTED.size),
+        &tx,
+        &cancel,
+        &|| {},
+    )
+    .unwrap();
     server.join().unwrap();
     verify_file(&temp.destination(), &EXPECTED).unwrap();
 }
@@ -139,7 +290,19 @@ fn http_errors_wrong_lengths_and_interrupted_bodies_are_rejected() {
         let (url, server) = serve(response);
         let temp = TestDir::new();
         let (tx, _) = std::sync::mpsc::channel();
-        assert!(download_file_with_progress(&url, &temp.destination(), &EXPECTED, &tx).is_err());
+        let cancel = AtomicBool::new(false);
+        assert!(
+            download_file_with_progress(
+                &url,
+                &temp.destination(),
+                &EXPECTED,
+                ProgressContext::single(EXPECTED.size),
+                &tx,
+                &cancel,
+                &|| {},
+            )
+            .is_err()
+        );
         server.join().unwrap();
         assert!(!temp.destination().exists());
         assert!(!temp.0.join("model.bin.part").exists());

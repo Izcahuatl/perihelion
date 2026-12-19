@@ -199,3 +199,149 @@ fn oversized_audio_is_split_into_bounded_ordered_chunks() {
     assert_eq!(recovered, (0..37).map(|s| s as f32).collect::<Vec<_>>());
     assert!(output.is_empty());
 }
+
+#[test]
+fn audio_buffer_caps_growth_and_reports_dropped_samples() {
+    let buffer = AudioBuffer::with_max_samples(6);
+    buffer.extend_samples([1.0, 2.0, 3.0, 4.0]);
+    buffer.extend_samples([5.0, 6.0, 7.0, 8.0, 9.0]);
+    let mut drained = Vec::new();
+    let dropped = buffer.drain_into(&mut drained);
+    assert_eq!(dropped, 3);
+    assert_eq!(drained, [4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    assert_eq!(buffer.drain_into(&mut drained), 0);
+    assert!(drained.is_empty());
+}
+
+#[test]
+fn vad_segments_leftover_speech_independently_after_max_segment_split() {
+    let chunk = 4;
+    let max_segment = 8; // 2 chunks
+    let mut seg = super::VadSegmenter::new(16, chunk, max_segment);
+    let mut levels = Vec::new();
+    let mut segments = Vec::new();
+
+    // Two loud chunks (utterance 1 hits max_segment) followed by a loud chunk and 6 silent chunks.
+    // The leftover loud chunk is evaluated independently (not averaged with silence) and emits
+    // its own segment, while the trailing silence chunks remain idle.
+    let mut audio = vec![0.2; 12]; // 3 loud chunks
+    audio.extend(vec![0.0; 24]); // 6 silent chunks
+    seg.push_and_segment(&audio, |rms| levels.push(rms), |s| segments.push(s));
+
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0], vec![0.2; 8]);
+    assert_eq!(segments[1], [vec![0.2; 4], vec![0.0; 4]].concat());
+    assert!(levels[0] > 0.1);
+    assert!(levels[2] > 0.1);
+    assert!(levels[3] < 0.001);
+}
+
+#[test]
+fn vad_flushes_active_speech_tail_and_ignores_idle_silence() {
+    let mut seg = super::VadSegmenter::new(16, 4, 16);
+    let mut segments = Vec::new();
+    seg.push_and_segment(&[0.0; 6], |_| {}, |s| segments.push(s));
+    assert!(segments.is_empty());
+    assert!(seg.flush_tail().is_none());
+
+    seg.push_and_segment(&[0.3; 5], |_| {}, |s| segments.push(s));
+    assert!(segments.is_empty());
+    let tail = seg.flush_tail().expect("active speech tail should flush");
+    assert_eq!(tail, vec![0.3; 5]);
+    assert!(seg.flush_tail().is_none());
+}
+
+#[test]
+fn vad_preserves_speech_following_long_silence_in_same_batch() {
+    let mut seg = super::VadSegmenter::new(4, 4, 32);
+    let mut segments = Vec::new();
+    let mut audio = vec![0.0; 20]; // 5 silent chunks (> idle_max_samples = 12)
+    audio.extend(vec![0.25; 4]); // 1 loud chunk in same batch
+    audio.extend(vec![0.0; 24]); // 6 silent chunks to end utterance
+    seg.push_and_segment(&audio, |_| {}, |s| segments.push(s));
+    assert_eq!(segments.len(), 1);
+    assert!(segments[0].iter().any(|&s| s >= 0.2));
+}
+
+#[test]
+fn multichannel_downmix_averages_all_channels_and_preserves_input2() {
+    // Stereo input where channel 0 (Input 1) is silent and channel 1 (Input 2) carries audio.
+    let stereo = [0.0f32, 0.8, 0.0, -0.4, 0.2, 0.6];
+    let mono: Vec<f32> = super::downmix_to_mono(&stereo, 2, |v| v).collect();
+    assert_eq!(mono.len(), 3);
+    assert!((mono[0] - 0.4).abs() < 1e-6);
+    assert!((mono[1] - (-0.2)).abs() < 1e-6);
+    assert!((mono[2] - 0.4).abs() < 1e-6);
+
+    // 4-channel input averages across all 4 channels per frame.
+    let quad = [0.0f32, 0.0, 0.0, 1.0, 0.2, 0.4, 0.6, 0.8];
+    let mono_quad: Vec<f32> = super::downmix_to_mono(&quad, 4, |v| v).collect();
+    assert_eq!(mono_quad.len(), 2);
+    assert!((mono_quad[0] - 0.25).abs() < 1e-6);
+    assert!((mono_quad[1] - 0.5).abs() < 1e-6);
+
+    // i16 conversion works cleanly on channel 2.
+    let stereo_i16 = [0i16, 16384];
+    let mono_i16: Vec<f32> =
+        super::downmix_to_mono(&stereo_i16, 2, |v| v as f32 / 32768.0).collect();
+    assert!((mono_i16[0] - 0.25).abs() < 1e-6);
+
+    // Partial trailing frame averages over the present samples instead of dividing by channel count.
+    let partial = [0.4f32, 0.8, 0.6];
+    let mono_partial: Vec<f32> = super::downmix_to_mono(&partial, 2, |v| v).collect();
+    assert_eq!(mono_partial.len(), 2);
+    assert!((mono_partial[0] - 0.6).abs() < 1e-6);
+    assert!((mono_partial[1] - 0.6).abs() < 1e-6);
+}
+
+#[test]
+fn utterance_queue_overflow_emits_warning_instead_of_blocking() {
+    let (utterance_tx, _utterance_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(1);
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let ctx = eframe::egui::Context::default();
+
+    super::enqueue_utterance(&utterance_tx, vec![0.1; 4], &event_tx, &ctx);
+    assert!(event_rx.try_recv().is_err());
+
+    super::enqueue_utterance(&utterance_tx, vec![0.2; 4], &event_tx, &ctx);
+    assert!(matches!(
+        event_rx.try_recv().unwrap(),
+        crate::events::TranscriptionEvent::Warning(msg) if msg.contains("dropped")
+    ));
+}
+
+#[test]
+fn vad_honors_configurable_threshold_silence_duration_and_activity_events() {
+    assert_eq!(super::silence_chunks_for(16000, 1600, 600), 6);
+    assert_eq!(super::silence_chunks_for(16000, 1600, 200), 2);
+    assert_eq!(super::silence_chunks_for(16000, 1600, 0), 1);
+
+    let mut seg = super::VadSegmenter::with_params(1600, 160, 16000, 0.05, 200);
+    let mut activities = Vec::new();
+    let mut segments = Vec::new();
+
+    // Below threshold 0.05 -> should remain silent.
+    seg.push_and_segment_with_activity(
+        &[0.02; 480],
+        |_| {},
+        |active| activities.push(active),
+        |s| segments.push(s),
+    );
+    assert!(activities.is_empty());
+    assert!(segments.is_empty());
+
+    // Lower threshold to 0.01 and keep 200ms (2 chunks) pause duration.
+    seg.set_params(0.01, 200);
+    let mut audio = vec![0.02; 160]; // 1 loud chunk -> activity true
+    audio.extend(vec![0.0; 320]); // 2 silent chunks -> ends segment & activity false
+    seg.push_and_segment_with_activity(
+        &audio,
+        |_| {},
+        |active| activities.push(active),
+        |s| segments.push(s),
+    );
+    assert_eq!(activities, [true, false]);
+    assert_eq!(segments.len(), 1);
+    // Includes the 480 lead-in samples retained before the threshold was lowered plus 160 + 320.
+    assert_eq!(segments[0].len(), 960);
+}

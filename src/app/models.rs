@@ -7,6 +7,7 @@ use eframe::egui;
 use std::borrow::Cow;
 use std::sync::{
     Arc,
+    atomic::{AtomicBool, Ordering},
     mpsc::{TryRecvError, channel},
 };
 use std::thread;
@@ -26,7 +27,7 @@ impl PerihelionApp {
         }
     }
 
-    pub(super) fn start_download(&mut self, variant: ModelVariant) {
+    pub(super) fn start_download(&mut self, variant: ModelVariant, ctx: &egui::Context) {
         if self.download_rx.is_some()
             || self.init_rx.is_some()
             || self.transcription_rx.is_some()
@@ -37,24 +38,47 @@ impl PerihelionApp {
             );
             return;
         }
+        self.confirm_delete_model = None;
+        let files = variant.files();
+        let overall_total: u64 = files.iter().map(|f| f.size).sum();
         self.set_model_status(
             variant,
             ModelStatus::Downloading {
                 current_file: Arc::from("Checking model files..."),
+                file_index: 0,
+                file_count: files.len(),
                 current_bytes: 0,
                 total_bytes: 0,
+                overall_bytes: 0,
+                overall_total,
+                bytes_per_sec: 0.0,
             },
         );
         self.downloading_variant = Some(variant);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download_cancel = Some(cancel.clone());
         let (tx, rx) = channel();
         self.download_rx = Some(rx);
+        let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let event = match install_model(&variant.model_dir(), variant, &tx) {
+            let wake = || ctx_clone.request_repaint();
+            let event = match install_model(&variant.model_dir(), variant, &tx, &cancel, wake) {
                 Ok(()) => DownloadEvent::AllDone,
+                Err(error) if error.is::<crate::download::DownloadCancelled>() => {
+                    DownloadEvent::Cancelled
+                }
                 Err(error) => DownloadEvent::Error(error.to_string()),
             };
             let _ = tx.send(event);
+            ctx_clone.request_repaint();
         });
+    }
+
+    pub(super) fn cancel_download(&mut self) {
+        if let Some(cancel) = &self.download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.status_message = Cow::Borrowed("Cancelling download...");
+        }
     }
 
     pub(super) fn take_startup_model(&mut self) -> Option<ModelVariant> {
@@ -171,28 +195,66 @@ impl PerihelionApp {
         let variant = self.downloading_variant.unwrap_or(ModelVariant::Small);
         loop {
             match rx.try_recv() {
-                Ok(DownloadEvent::Checking(file)) => self.set_model_status(
+                Ok(DownloadEvent::Checking {
+                    label,
+                    file_index,
+                    file_count,
+                    overall_bytes,
+                    overall_total,
+                }) => self.set_model_status(
                     variant,
                     ModelStatus::Downloading {
-                        current_file: Arc::from(format!("Checking: {file}")),
+                        current_file: Arc::from(label),
+                        file_index,
+                        file_count,
                         current_bytes: 0,
                         total_bytes: 0,
+                        overall_bytes,
+                        overall_total,
+                        bytes_per_sec: 0.0,
                     },
                 ),
-                Ok(DownloadEvent::Progress { file, bytes, total }) => self.set_model_status(
+                Ok(DownloadEvent::Progress {
+                    file,
+                    file_index,
+                    file_count,
+                    bytes,
+                    total,
+                    overall_bytes,
+                    overall_total,
+                    bytes_per_sec,
+                }) => self.set_model_status(
                     variant,
                     ModelStatus::Downloading {
                         current_file: file,
+                        file_index,
+                        file_count,
                         current_bytes: bytes,
                         total_bytes: total,
+                        overall_bytes,
+                        overall_total,
+                        bytes_per_sec,
                     },
                 ),
                 Ok(DownloadEvent::FileDone(file)) => {
                     self.status_message = Cow::Owned(format!("Verified: {file}"))
                 }
+                Ok(DownloadEvent::Cancelled) => {
+                    let restored = if variant.files_have_expected_sizes(&variant.model_dir()) {
+                        ModelStatus::Ready
+                    } else {
+                        ModelStatus::NotDownloaded
+                    };
+                    self.set_model_status(variant, restored);
+                    self.downloading_variant = None;
+                    self.download_cancel = None;
+                    self.status_message = Cow::Borrowed("Download cancelled");
+                    return;
+                }
                 Ok(DownloadEvent::Error(error)) => {
                     self.set_model_status(variant, ModelStatus::Error(error));
                     self.downloading_variant = None;
+                    self.download_cancel = None;
                     self.status_message =
                         Cow::Borrowed("Download failed. Retry / Repair is available in Manage.");
                     return;
@@ -200,6 +262,7 @@ impl PerihelionApp {
                 Ok(DownloadEvent::AllDone) => {
                     self.set_model_status(variant, ModelStatus::Ready);
                     self.downloading_variant = None;
+                    self.download_cancel = None;
                     self.status_message = Cow::Borrowed("Download complete");
                     return;
                 }
@@ -215,6 +278,7 @@ impl PerihelionApp {
                         ),
                     );
                     self.downloading_variant = None;
+                    self.download_cancel = None;
                     return;
                 }
             }

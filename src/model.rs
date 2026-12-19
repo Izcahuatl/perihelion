@@ -180,7 +180,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let (tx, rx) = std::sync::mpsc::channel();
-            crate::download::install_model(&directory, variant, &tx).unwrap();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            crate::download::install_model(&directory, variant, &tx, &cancel, || {}).unwrap();
             drop(tx);
             let events = rx.into_iter().collect::<Vec<_>>();
             assert_eq!(

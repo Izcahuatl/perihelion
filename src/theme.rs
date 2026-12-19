@@ -1,5 +1,58 @@
 use eframe::egui;
 
+#[cfg(target_os = "windows")]
+const CJK_FALLBACK_FONTS: &[(&str, &str)] = &[
+    ("SysCJK_SC", r"C:\Windows\Fonts\msyh.ttc"),
+    ("SysCJK_JP", r"C:\Windows\Fonts\YuGothR.ttc"),
+    ("SysCJK_JP_Legacy", r"C:\Windows\Fonts\msgothic.ttc"),
+];
+
+#[cfg(not(target_os = "windows"))]
+const CJK_FALLBACK_FONTS: &[(&str, &str)] = &[
+    (
+        "SysCJK_Noto",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ),
+    (
+        "SysCJK_Noto_Alt",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ),
+    (
+        "SysCJK_WenQuanYi",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ),
+];
+
+fn load_cjk_fallbacks(fonts: &mut egui::FontDefinitions) {
+    let mut loaded = Vec::new();
+    for &(name, path) in CJK_FALLBACK_FONTS {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                name.to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            loaded.push(name.to_owned());
+        }
+    }
+    if loaded.is_empty() {
+        return;
+    }
+    for family in [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+        egui::FontFamily::Name("Title".into()),
+    ] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            // Insert right after the embedded primary font (index 0) so CJK glyphs
+            // that are absent in AraletN/TitleFont render cleanly without "?" boxes.
+            let insert_at = 1.min(list.len());
+            for (offset, name) in loaded.iter().enumerate() {
+                list.insert(insert_at + offset, name.clone());
+            }
+        }
+    }
+}
+
 pub fn load_custom_font(cc: &eframe::CreationContext<'_>) {
     let font_data_woff2 = include_bytes!("../assets/font.woff2");
     let title_font_data_woff2 = include_bytes!("../assets/title.woff2");
@@ -34,6 +87,7 @@ pub fn load_custom_font(cc: &eframe::CreationContext<'_>) {
         egui::FontFamily::Name("Title".into()),
         vec!["TitleFont".to_owned()],
     );
+    load_cjk_fallbacks(&mut fonts);
 
     cc.egui_ctx.set_fonts(fonts);
 }

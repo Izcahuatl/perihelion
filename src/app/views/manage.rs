@@ -6,14 +6,6 @@ use std::borrow::Cow;
 impl PerihelionApp {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.settings.language;
-        ui.heading(
-            egui::RichText::new(lang.tr("Manage Models"))
-                .size(22.0)
-                .strong(),
-        );
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for variant in &[ModelVariant::Small, ModelVariant::Large] {
@@ -85,28 +77,43 @@ impl PerihelionApp {
 
                         if let ModelStatus::Downloading {
                             current_file,
+                            file_index,
+                            file_count,
                             current_bytes,
                             total_bytes,
+                            overall_bytes,
+                            overall_total,
+                            bytes_per_sec,
                         } = &status
                         {
                             ui.add_space(4.0);
-                            if *total_bytes > 0 {
-                                let progress = *current_bytes as f32 / *total_bytes as f32;
-                                ui.add_sized(
-                                    [ui.available_width(), 16.0],
-                                    egui::ProgressBar::new(progress).text(format!(
-                                        "{}  {} / {} MB",
-                                        current_file,
-                                        current_bytes / 1_000_000,
-                                        total_bytes / 1_000_000
-                                    )),
-                                );
+                            let overall_progress = if *overall_total > 0 {
+                                (*overall_bytes as f32 / *overall_total as f32).clamp(0.0, 1.0)
+                            } else if *total_bytes > 0 {
+                                (*current_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
                             } else {
-                                ui.add_sized(
-                                    [ui.available_width(), 16.0],
-                                    egui::ProgressBar::new(0.0).text(current_file.as_ref()),
-                                );
-                            }
+                                0.0
+                            };
+                            let text = if *total_bytes > 0 {
+                                let speed_mb = *bytes_per_sec / 1_000_000.0;
+                                format!(
+                                    "{}/{}  {}  {} / {} MB  ({:.1} MB/s)",
+                                    file_index,
+                                    file_count,
+                                    current_file,
+                                    current_bytes / 1_000_000,
+                                    total_bytes / 1_000_000,
+                                    speed_mb
+                                )
+                            } else if *file_index > 0 {
+                                format!("{file_index}/{file_count}  {current_file}")
+                            } else {
+                                current_file.to_string()
+                            };
+                            ui.add_sized(
+                                [ui.available_width(), 16.0],
+                                egui::ProgressBar::new(overall_progress).text(text),
+                            );
                         }
 
                         if let ModelStatus::Error(e) = &status {
@@ -116,6 +123,11 @@ impl PerihelionApp {
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| match &status {
+                            ModelStatus::Downloading { .. }
+                                if ui.button(lang.tr("Cancel")).clicked() =>
+                            {
+                                self.cancel_download();
+                            }
                             ModelStatus::NotDownloaded | ModelStatus::Error(_) => {
                                 let already_downloading = self.download_rx.is_some()
                                     || self.init_rx.is_some()
@@ -131,7 +143,65 @@ impl PerihelionApp {
                                     )),
                                 );
                                 if btn.clicked() {
-                                    self.start_download(variant);
+                                    self.start_download(variant, ctx);
+                                }
+                                if matches!(status, ModelStatus::Error(_)) {
+                                    ui.add_space(8.0);
+                                    let confirming = self.confirm_delete_model == Some(variant);
+                                    let delete_label = if confirming {
+                                        lang.tr("Confirm Delete?")
+                                    } else {
+                                        lang.tr("Delete")
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !already_downloading,
+                                            egui::Button::new(
+                                                egui::RichText::new(delete_label)
+                                                    .color(egui::Color32::from_rgb(200, 80, 80)),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        if confirming {
+                                            self.confirm_delete_model = None;
+                                            if is_active {
+                                                if self.is_listening {
+                                                    self.set_listening(false, ctx);
+                                                }
+                                                self.engine = None;
+                                                self.active_model = None;
+                                            }
+                                            match std::fs::remove_dir_all(variant.model_dir()) {
+                                                Ok(()) => {
+                                                    self.set_model_status(
+                                                        variant,
+                                                        ModelStatus::NotDownloaded,
+                                                    );
+                                                    self.status_message =
+                                                        Cow::Borrowed("Model deleted");
+                                                }
+                                                Err(error)
+                                                    if error.kind()
+                                                        == std::io::ErrorKind::NotFound =>
+                                                {
+                                                    self.set_model_status(
+                                                        variant,
+                                                        ModelStatus::NotDownloaded,
+                                                    );
+                                                    self.status_message =
+                                                        Cow::Borrowed("Model deleted");
+                                                }
+                                                Err(error) => {
+                                                    self.status_message = Cow::Owned(format!(
+                                                        "Could not delete model: {error}"
+                                                    ))
+                                                }
+                                            }
+                                        } else {
+                                            self.confirm_delete_model = Some(variant);
+                                        }
+                                    }
                                 }
                             }
                             ModelStatus::Ready => {
@@ -167,41 +237,53 @@ impl PerihelionApp {
                                     )
                                     .clicked()
                                 {
-                                    self.start_download(variant);
+                                    self.start_download(variant, ctx);
                                 }
                                 ui.add_space(8.0);
+                                let confirming = self.confirm_delete_model == Some(variant);
+                                let delete_label = if confirming {
+                                    lang.tr("Confirm Delete?")
+                                } else {
+                                    lang.tr("Delete")
+                                };
                                 if ui
                                     .add_enabled(
                                         self.transcription_rx.is_none()
                                             && self.download_rx.is_none()
                                             && self.init_rx.is_none(),
                                         egui::Button::new(
-                                            egui::RichText::new(lang.tr("Delete"))
+                                            egui::RichText::new(delete_label)
                                                 .color(egui::Color32::from_rgb(200, 80, 80)),
                                         ),
                                     )
                                     .clicked()
                                 {
-                                    if is_active {
-                                        if self.is_listening {
-                                            self.set_listening(false, ctx);
+                                    if confirming {
+                                        self.confirm_delete_model = None;
+                                        if is_active {
+                                            if self.is_listening {
+                                                self.set_listening(false, ctx);
+                                            }
+                                            self.engine = None;
+                                            self.active_model = None;
                                         }
-                                        self.engine = None;
-                                        self.active_model = None;
-                                    }
-                                    match std::fs::remove_dir_all(variant.model_dir()) {
-                                        Ok(()) => {
-                                            self.set_model_status(
-                                                variant,
-                                                ModelStatus::NotDownloaded,
-                                            );
-                                            self.status_message = Cow::Borrowed("Model deleted");
+                                        match std::fs::remove_dir_all(variant.model_dir()) {
+                                            Ok(()) => {
+                                                self.set_model_status(
+                                                    variant,
+                                                    ModelStatus::NotDownloaded,
+                                                );
+                                                self.status_message =
+                                                    Cow::Borrowed("Model deleted");
+                                            }
+                                            Err(error) => {
+                                                self.status_message = Cow::Owned(format!(
+                                                    "Could not delete model: {error}"
+                                                ))
+                                            }
                                         }
-                                        Err(error) => {
-                                            self.status_message = Cow::Owned(format!(
-                                                "Could not delete model: {error}"
-                                            ))
-                                        }
+                                    } else {
+                                        self.confirm_delete_model = Some(variant);
                                     }
                                 }
                             }
